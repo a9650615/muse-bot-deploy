@@ -3,7 +3,8 @@
 #
 # 只讀不寫：所有探測都是唯讀指令（is-active、stat、list、whoami）。
 # 憑證永遠不印出：pairing-code 只看形狀、*.addr 只看存在與權限、token 只看名稱在清單與檔案權限。
-# exit code：有 FAIL 項回 1，否則 0（WARN/SKIP 不影響）。
+# --side auto 與 setup.sh 用同一套判斷（lib/detect.sh）：判斷不出端別時 exit 2 停下不猜，
+# 行為與 setup.sh 一致。其餘 exit code：有 FAIL 項回 1，否則 0（WARN/SKIP 不影響）。
 #
 # 用法：./doctor.sh [--config FILE] [--side auto|host|vm|all] [--quick]
 #   --quick  跳過 tailcat ping（DERP 探測較慢）
@@ -12,6 +13,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 . "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=lib/detect.sh
+. "$SCRIPT_DIR/lib/detect.sh"
 
 CONFIG_FILE="${MUSE_BOT_DEPLOY_CONFIG:-$SCRIPT_DIR/config.env}"
 SIDE="auto"
@@ -22,7 +25,8 @@ usage() {
   cat <<'EOF'
 Usage: doctor.sh [options]
   --config FILE     設定檔（預設 ./config.env）
-  --side SIDE       auto|host|vm|all（auto：VM 標記存在跑 vm，否則 host）
+  --side SIDE       auto|host|vm|all（auto：與 setup.sh 同一套判斷（lib/detect.sh）；
+                    判斷不出端別時 exit 2 停下，不檢查任一端）
   --quick           跳過耗時的連線探測
   -h, --help        這段說明
 EOF
@@ -39,6 +43,11 @@ while [ $# -gt 0 ]; do
 done
 
 mb_load_config "$CONFIG_FILE"
+# VM_HOME 未設定時先探測（與 setup.sh／install-vm.sh 同一套探測邏輯），
+# 探測不到維持未設定，由 doctor_vm 照原行為報 FAIL。
+if [ -z "${VM_HOME:-}" ]; then
+  mb_probe_vm_values || true
+fi
 mb_apply_defaults
 
 # doctor 只用免密 sudo 做唯讀探測，不跳互動式密碼提示。
@@ -416,14 +425,46 @@ PYEOF
   fi
 }
 
+fmt_signals() {
+  local s="${1:-}"
+  if [ -z "$s" ]; then
+    printf '（無）'
+  else
+    printf '%s' "$s" | tr '\n' ' ' | sed 's/ *$//'
+  fi
+}
+
 main() {
   case "$SIDE" in
     auto)
-      if [ -d "$VM_HOME/tailcat" ] && systemctl cat tailcat-orca.service >/dev/null 2>&1; then
-        doctor_vm
-      else
-        doctor_host
-      fi
+      # 與 setup.sh 同一套判斷（lib/detect.sh 的 mb_detect_side），不再各用一套規則：
+      # 判斷不出端別（unknown／ambiguous）時與 setup.sh 一致：列訊號、exit 2、不猜。
+      local vm_signals host_signals detected
+      vm_signals="$(mb_detect_vm_signals)"
+      host_signals="$(mb_detect_host_signals)"
+      detected="$(mb_detect_side)"
+      printf '[doctor] VM 訊號：%s\n' "$(fmt_signals "$vm_signals")"
+      printf '[doctor] host 訊號：%s\n' "$(fmt_signals "$host_signals")"
+      case "$detected" in
+        vm)
+          printf '[doctor] 判斷：VM 端（--side auto）\n'
+          doctor_vm
+          ;;
+        host)
+          printf '[doctor] 判斷：host 端（--side auto）\n'
+          doctor_host
+          ;;
+        unknown)
+          mb_err "判斷不明：VM 與 host 的訊號都沒有，無法確定這台機器的角色（與 setup.sh 一致）。"
+          mb_err "不要猜：請使用者確認這台機器的角色，或用 --side vm|host 明確指定再跑；本次不檢查任一端。"
+          exit 2
+          ;;
+        ambiguous)
+          mb_err "判斷不明：VM 與 host 的訊號都有（見上），無法確定這台機器的角色（與 setup.sh 一致）。"
+          mb_err "不要猜：請使用者確認這台機器的角色，或用 --side vm|host 明確指定再跑；本次不檢查任一端。"
+          exit 2
+          ;;
+      esac
       ;;
     host) doctor_host ;;
     vm) doctor_vm ;;

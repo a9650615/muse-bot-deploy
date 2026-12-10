@@ -9,6 +9,7 @@
 #   - install-host --dry-run：exit 0 且 fixture 樹零寫入、stub 無異動呼叫
 #   - install-vm --dry-run：exit 0 且 VM_HOME 零寫入
 #   - setup.sh：VM／host 判斷、判斷不明與缺值停下、權限偵測（fixture 覆寫探測根目錄）
+#   - doctor --side auto：與 setup.sh 同一 fixture 判斷相同（共用 lib/detect.sh）
 #   - uninstall-host 未加 --yes：只印計畫 exit 2
 #   - secret-scan：repo 本身乾淨
 # 任何一項失敗 exit 1。執行：bash tests/run-tests.sh
@@ -494,6 +495,63 @@ if [ "$(id -u)" != "0" ]; then
   if cmp -s "$TMP/det-perm-before.txt" "$TMP/det-perm-after.txt"; then t_pass "權限不足未安裝（零寫入）"; else t_fail "權限不足時仍寫入了 VM_HOME"; fi
 else
   t_pass "root 環境略過 sudo 偵測測試"
+fi
+
+printf '== T18 doctor --side auto 與 setup 判斷相同 ==\n'
+# 同一組 fixture 探測覆寫下，setup.sh 的判斷（T12/T13/T14 輸出）與 doctor --side auto 必須一致；
+# doctor 的 exit code 在 fixture 上可能因 FAIL 項為 1，只看判斷頁首與不明時的 rc=2。
+env HOME="$DETFIX/home" PATH="$DETPATH" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/cell/runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/systemd-system" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/systemd-user-empty" \
+  bash "$ROOT/doctor.sh" --config "$TMP/no-such-config.env" --side auto --quick > "$TMP/t18-vm.out" 2>&1
+assert_contains "doctor auto 判斷 VM 端" "$TMP/t18-vm.out" "[doctor] 判斷：VM 端"
+assert_contains "doctor auto 跑 VM 檢查" "$TMP/t18-vm.out" "== VM 端檢查 =="
+assert_not_contains "doctor auto 未跑 host 檢查" "$TMP/t18-vm.out" "== host 端檢查 =="
+assert_not_contains "doctor auto 探測 VM_HOME（非未設定）" "$TMP/t18-vm.out" "VM_HOME 未設定"
+if grep -qF '[setup] 判斷：VM 端' "$TMP/t12.out" && grep -qF '[doctor] 判斷：VM 端' "$TMP/t18-vm.out"; then
+  t_pass "同一 VM fixture：setup 與 doctor 判斷相同"
+else
+  t_fail "同一 VM fixture：setup 與 doctor 判斷不同"
+fi
+env HOME="$DETFIX/hosthome" PATH="$DETPATH" STUB_TAILSCALE_IP="192.0.2.5" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/no-opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/no-runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/empty-homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/empty-sysd" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/hosthome/.config/systemd/user" \
+  bash "$ROOT/doctor.sh" --config "$FIX/config.env" --side auto --quick > "$TMP/t18-host.out" 2>&1
+assert_contains "doctor auto 判斷 host 端" "$TMP/t18-host.out" "[doctor] 判斷：host 端"
+assert_contains "doctor auto 跑 host 檢查" "$TMP/t18-host.out" "== host 端檢查 =="
+assert_not_contains "doctor auto 未跑 VM 檢查" "$TMP/t18-host.out" "== VM 端檢查 =="
+if grep -qF '[setup] 判斷：host 端' "$TMP/t13.out" && grep -qF '[doctor] 判斷：host 端' "$TMP/t18-host.out"; then
+  t_pass "同一 host fixture：setup 與 doctor 判斷相同"
+else
+  t_fail "同一 host fixture：setup 與 doctor 判斷不同"
+fi
+env HOME="$DETFIX/home" PATH="$DETPATH" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/no-opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/no-runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/empty-homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/empty-sysd" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/systemd-user-empty" \
+  bash "$ROOT/doctor.sh" --config "$TMP/no-such-config.env" --side auto --quick > "$TMP/t18-unknown.out" 2>&1
+assert_eq "doctor 判斷不明時 rc=2（與 setup 一致）" "2" "$?"
+assert_contains "doctor 判斷不明說明" "$TMP/t18-unknown.out" "判斷不明"
+assert_not_contains "doctor 未跑 VM 檢查" "$TMP/t18-unknown.out" "== VM 端檢查 =="
+assert_not_contains "doctor 未跑 host 檢查" "$TMP/t18-unknown.out" "== host 端檢查 =="
+if grep -qF '判斷不明' "$TMP/t14.out" && grep -qF '判斷不明' "$TMP/t18-unknown.out"; then
+  t_pass "同一不明 fixture：setup 與 doctor 都停下不猜"
+else
+  t_fail "同一不明 fixture：setup 與 doctor 行為不同"
 fi
 
 printf '== T11 secret-scan 本機規則 ==\n'
