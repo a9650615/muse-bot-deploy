@@ -3,6 +3,19 @@
 把本機 host 與遠端 VM 上的 bot 打通的安裝步驟包成兩支可重跑的腳本；
 VM 換掉或新開時，兩端各 clone 一次、各跑一支即可接回來。
 
+## 如果你是 AI 助理（先讀這段）
+
+使用者把這個 repo 的網址貼給你，通常就是要你在這台機器上把部署裝好。
+完整流程見 [AGENTS.md](AGENTS.md)，摘要：
+
+1. clone 到暫存目錄，先跑 `./setup.sh --dry-run`（自動判斷 VM 端或 host 端並探測設定，
+   只預覽、不安裝、不需要 root）。
+2. 把判斷結果、探測值和安裝計畫摘要給使用者看，等確認後才正式安裝；
+   使用者已明確說「直接裝」時可跳過確認。
+3. 缺值就問使用者，不要猜；判斷不明時 `setup.sh` 會停下，回報訊號請使用者確認角色。
+4. 不要重啟你自己正在執行的 runtime／agent，也不要印出任何憑證內容。
+5. 裝完跑 `./doctor.sh` 驗證並回報摘要，收尾刪掉暫存 clone。
+
 打通後長這樣：
 
 - **host → VM 的 forward（預設）**：VM 上的 Orca 埠（6768）經 tailcat forward 到
@@ -35,6 +48,27 @@ tailcat 安裝：macOS `brew install tailcat`、Windows `scoop install tailcat`�
 git clone https://github.com/<you>/muse-bot-deploy.git
 cd muse-bot-deploy
 ```
+
+或者用單一入口 `./setup.sh`：它會自動判斷這台是 VM 端還是 host 端、
+探測能探到的設定，再呼叫對應的安裝腳本。
+
+```sh
+./setup.sh --dry-run   # 先看判斷結果、探測值與安裝計畫（不改東西）
+./setup.sh             # 正式安裝（需要 root 時見下方權限說明）
+```
+
+`setup.sh` 的判斷與探測（邏輯在 `lib/detect.sh`）：
+
+- VM 端訊號：hatch runtime 目錄、runtime-cell 標記檔、家目錄下的 runtime hooks
+  定義目錄、系統級 Orca／tailcat 服務。
+- host 端訊號：使用者級 forward 服務、OpenMausBot 團隊設定檔或指令、已登入的 Tailscale。
+- 兩邊都沒有或兩邊都有就停下說明（exit 2），不猜端別；探測不到的必要值
+  停下並逐項列缺值（exit 3），不猜值。
+- VM 端在沒有 `config.env` 時可以只靠探測完成（VM 家目錄、Orca 埠、既有
+  proxy 與區號等都可探測）；host 端的房間名單這類需要使用者決定的值探測不到，
+  仍要填 `config.env`。
+- 權限：VM 端正式安裝需要 root，`setup.sh` 會偵測是否已是 root 或有免密 sudo，
+  兩者都沒有就停下說明（exit 4）；`--dry-run` 不需要權限。
 
 ### 2. host 端：填設定、跑安裝、驗證
 
@@ -107,6 +141,7 @@ Orca 相關（僅 `ENABLE_ORCA=true`）：把 Orca `run.sh` 的 `--pairing-addre
 
 | 指令 | 在哪跑 | 做什麼 |
 |---|---|---|
+| `./setup.sh [--dry-run] [--config FILE] [--side auto\|vm\|host] [-- <參數>]` | 兩端 | 單一入口：自動判斷端別、探測設定、呼叫對應安裝腳本（判斷不出／缺值／權限不足會停下說明） |
 | `./install-host.sh [--dry-run]` | host | forward + 帳號 + Maus bot/token；Orca 配對僅 `ENABLE_ORCA=true`（冪等） |
 | `./install-vm.sh [--dry-run]` | VM（root） | tailcat 服務 + runtime hook 自檢；Orca 配對位址修正僅 `ENABLE_ORCA=true` |
 | `./doctor.sh [--side host\|vm\|all] [--quick]` | 兩端 | 唯讀檢查，逐項 PASS/WARN/FAIL/SKIP（Orca 項目在關閉時報 SKIP）；FAIL 時 exit 1 |
@@ -127,7 +162,8 @@ Orca 相關（僅 `ENABLE_ORCA=true`）：把 Orca `run.sh` 的 `--pairing-addre
   `VM_ORCA_PORT`、`LOCAL_FORWARD_PORT`（留空=自動挑埠）
 - host：`CREDS_DIR`、`SERVICE_USER`（低權限帳號）、`OWNER_USER`（OperatorUser 要還原給誰）、
   `MAUS_TEAM_FILE`、`MAUS_BOT_NAME`、`MAUS_TOKEN_LABEL`、`MAUS_ROOMS`、`MAUS_BOT_MODEL`
-- VM：`VM_USER`、`VM_HOME`、`VM_HOOK_POLL_SECS`（hook 間隔秒數，預設 900）、
+- VM：`VM_USER`、`VM_HOME`（留空時 `./setup.sh`／`install-vm.sh` 會探測家目錄下
+  hooks／tailcat／orca 標記的唯一候選）、`VM_HOOK_POLL_SECS`（hook 間隔秒數，預設 900）、
   `VM_TAILCAT_REGION`（出口自動選區不穩時填實測可通的區號）、
   `VM_EGRESS_PROXY`（VM 連 DERP 需要的無認證 proxy，沒有留空）、`VM_PAIRING_ADDRESS`
 

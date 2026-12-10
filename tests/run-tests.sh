@@ -8,6 +8,7 @@
 #   - port picker：跳過被占用埠、沿用狀態檔
 #   - install-host --dry-run：exit 0 且 fixture 樹零寫入、stub 無異動呼叫
 #   - install-vm --dry-run：exit 0 且 VM_HOME 零寫入
+#   - setup.sh：VM／host 判斷、判斷不明與缺值停下、權限偵測（fixture 覆寫探測根目錄）
 #   - uninstall-host 未加 --yes：只印計畫 exit 2
 #   - secret-scan：repo 本身乾淨
 # 任何一項失敗 exit 1。執行：bash tests/run-tests.sh
@@ -38,8 +39,8 @@ assert_not_contains() {
 }
 
 printf '== T1 bash -n ==\n'
-for f in "$ROOT/install-host.sh" "$ROOT/uninstall-host.sh" "$ROOT/install-vm.sh" \
-         "$ROOT/uninstall-vm.sh" "$ROOT/doctor.sh" "$ROOT/lib/common.sh" \
+for f in "$ROOT/setup.sh" "$ROOT/install-host.sh" "$ROOT/uninstall-host.sh" "$ROOT/install-vm.sh" \
+         "$ROOT/uninstall-vm.sh" "$ROOT/doctor.sh" "$ROOT/lib/common.sh" "$ROOT/lib/detect.sh" \
          "$ROOT/vm/install-or-restore.sh" "$ROOT/vm/tailcat-health.sh" \
          "$ROOT/tools/secret-scan.sh" "$ROOT/tests/run-tests.sh"; do
   if bash -n "$f" 2>/dev/null; then t_pass "語法 OK: ${f##*/}"; else t_fail "語法錯誤: $f"; fi
@@ -350,6 +351,150 @@ bash "$ROOT/doctor.sh" --config "$FIX/vmdoctor.env" --side vm --quick > "$TMP/t1
 assert_contains "doctor hook wake FAIL" "$TMP/t10w.out" "[FAIL] 最近一次 hook 執行 outcome=wake"
 ENABLE_ORCA=false bash "$ROOT/doctor.sh" --config "$FIX/config.env" --side host --quick > "$TMP/t10h.out" 2>&1
 assert_contains "doctor host Orca 環境 SKIP" "$TMP/t10h.out" "Orca 環境 'fixtureenv' 檢查略過"
+
+printf '== T12 setup.sh 判斷 VM + 探測（無 config） ==\n'
+DETFIX="$TMP/detect"
+mkdir -p "$DETFIX/home" "$DETFIX/homeroot/vmhome/hooks/definitions" \
+         "$DETFIX/homeroot/vmhome/tailcat" "$DETFIX/homeroot/vmhome/orca" \
+         "$DETFIX/opt-hatch" "$DETFIX/cell" "$DETFIX/systemd-system" \
+         "$DETFIX/systemd-user-empty" "$DETFIX/empty-homeroot" "$DETFIX/empty-sysd" \
+         "$DETFIX/hosthome/.config/systemd/user" "$DETFIX/hosthome/.config/openmausbot" \
+         "$DETFIX/stubbin"
+touch "$DETFIX/cell/runtime-cell.kdl"
+touch "$DETFIX/systemd-system/orca.service" "$DETFIX/systemd-system/tailcat-orca.service"
+touch "$DETFIX/hosthome/.config/systemd/user/muse-server-forward.service"
+printf 'version: 1\n' > "$DETFIX/hosthome/.config/openmausbot/team.yaml"
+printf '#!/usr/bin/env bash\nexec app serve --port 6768\n' > "$DETFIX/homeroot/vmhome/orca/run.sh"
+printf '[Service]\nEnvironment=HTTP_PROXY=http://proxy.invalid:3128\n' > "$DETFIX/homeroot/vmhome/tailcat/tailcat-orca.service"
+cat > "$DETFIX/stubbin/systemctl" <<'SEOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "cat" ] && [ -f "${MB_DETECT_SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/${2:-}" ]; then exit 0; fi
+exit 1
+SEOF
+cat > "$DETFIX/stubbin/tailscale" <<'SEOF'
+#!/usr/bin/env bash
+if [ "${1:-} ${2:-}" = "ip -4" ] && [ -n "${STUB_TAILSCALE_IP:-}" ]; then printf '%s\n' "$STUB_TAILSCALE_IP"; fi
+exit 0
+SEOF
+cat > "$DETFIX/stubbin/fake-sudo" <<'SEOF'
+#!/usr/bin/env bash
+exit 1
+SEOF
+chmod +x "$DETFIX/stubbin/systemctl" "$DETFIX/stubbin/tailscale" "$DETFIX/stubbin/fake-sudo"
+DETPATH="$DETFIX/stubbin:/usr/bin:/bin"
+bash "$ROOT/setup.sh" --help >/dev/null 2>&1
+assert_eq "setup.sh --help rc=0" "0" "$?"
+find "$DETFIX/homeroot/vmhome" -type f | sort > "$TMP/det-vm-before.txt"
+env HOME="$DETFIX/home" PATH="$DETPATH" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/cell/runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/systemd-system" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/systemd-user-empty" \
+  bash "$ROOT/setup.sh" --config "$TMP/no-such-config.env" --dry-run > "$TMP/t12.out" 2>&1
+assert_eq "VM 判斷 dry-run rc=0" "0" "$?"
+assert_contains "判斷為 VM 端" "$TMP/t12.out" "[setup] 判斷：VM 端"
+assert_contains "VM 訊號列出" "$TMP/t12.out" "hatch-runtime-dir"
+assert_contains "VM_HOME 探測值" "$TMP/t12.out" "VM_HOME=$DETFIX/homeroot/vmhome（探測）"
+assert_contains "proxy 只標示不印值" "$TMP/t12.out" "值不印出"
+assert_not_contains "proxy 值未印出" "$TMP/t12.out" "proxy.invalid"
+assert_contains "呼叫 VM 安裝腳本" "$TMP/t12.out" "VM 端安裝開始"
+find "$DETFIX/homeroot/vmhome" -type f | sort > "$TMP/det-vm-after.txt"
+if cmp -s "$TMP/det-vm-before.txt" "$TMP/det-vm-after.txt"; then t_pass "VM dry-run 零寫入"; else t_fail "setup VM dry-run 寫入了 VM_HOME"; fi
+
+printf '== T13 setup.sh 判斷 host ==\n'
+env HOME="$DETFIX/hosthome" PATH="$DETPATH" STUB_TAILSCALE_IP="192.0.2.5" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/no-opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/no-runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/empty-homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/empty-sysd" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/hosthome/.config/systemd/user" \
+  bash "$ROOT/setup.sh" --config "$FIX/config.env" --dry-run > "$TMP/t13.out" 2>&1
+assert_eq "host 判斷 dry-run rc=0" "0" "$?"
+assert_contains "判斷為 host 端" "$TMP/t13.out" "[setup] 判斷：host 端"
+assert_contains "host 訊號列出" "$TMP/t13.out" "forward-user-service"
+assert_contains "呼叫 host 安裝腳本" "$TMP/t13.out" "host 端安裝開始"
+
+printf '== T14 setup.sh 判斷不明（無訊號） ==\n'
+env HOME="$DETFIX/home" PATH="$DETPATH" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/no-opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/no-runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/empty-homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/empty-sysd" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/systemd-user-empty" \
+  bash "$ROOT/setup.sh" --config "$TMP/no-such-config.env" --dry-run > "$TMP/t14.out" 2>&1
+assert_eq "無訊號時 rc=2" "2" "$?"
+assert_contains "判斷不明說明" "$TMP/t14.out" "判斷不明"
+assert_not_contains "未呼叫安裝腳本" "$TMP/t14.out" "端安裝開始"
+
+printf '== T15 setup.sh 判斷不明（兩邊都有訊號） ==\n'
+env HOME="$DETFIX/hosthome" PATH="$DETPATH" STUB_TAILSCALE_IP="192.0.2.5" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/cell/runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/systemd-system" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/hosthome/.config/systemd/user" \
+  bash "$ROOT/setup.sh" --config "$TMP/no-such-config.env" --dry-run > "$TMP/t15.out" 2>&1
+assert_eq "兩邊有訊號時 rc=2" "2" "$?"
+assert_contains "兩邊訊號說明" "$TMP/t15.out" "訊號都有"
+assert_not_contains "未呼叫安裝腳本" "$TMP/t15.out" "端安裝開始"
+
+printf '== T16 setup.sh 缺值停下 ==\n'
+mkdir -p "$TMP/det-amb-home/alpha/hooks/definitions" "$TMP/det-amb-home/beta/hooks/definitions"
+env HOME="$DETFIX/home" PATH="$DETPATH" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/no-opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/no-runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$TMP/det-amb-home" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/empty-sysd" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/systemd-user-empty" \
+  bash "$ROOT/setup.sh" --config "$TMP/no-such-config.env" --dry-run > "$TMP/t16a.out" 2>&1
+assert_eq "VM_HOME 探測不明時 rc=3" "3" "$?"
+assert_contains "缺值說明含 VM_HOME" "$TMP/t16a.out" "缺值：VM_HOME"
+assert_not_contains "未呼叫安裝腳本" "$TMP/t16a.out" "端安裝開始"
+sed 's/^MAUS_ROOMS=.*/MAUS_ROOMS=/' "$FIX/config.env" > "$TMP/host-norooms.env"
+env HOME="$DETFIX/hosthome" PATH="$DETPATH" STUB_TAILSCALE_IP="192.0.2.5" \
+  MB_DETECT_OPT_HATCH_DIR="$DETFIX/no-opt-hatch" \
+  MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/no-runtime-cell.kdl" \
+  MB_DETECT_HOME_ROOT="$DETFIX/empty-homeroot" \
+  MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/empty-sysd" \
+  MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+  MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+  SYSTEMD_USER_DIR="$DETFIX/hosthome/.config/systemd/user" \
+  bash "$ROOT/setup.sh" --config "$TMP/host-norooms.env" --dry-run > "$TMP/t16b.out" 2>&1
+assert_eq "MAUS_ROOMS 缺值時 rc=3" "3" "$?"
+assert_contains "缺值說明含 MAUS_ROOMS" "$TMP/t16b.out" "缺值：MAUS_ROOMS"
+assert_not_contains "未呼叫安裝腳本" "$TMP/t16b.out" "端安裝開始"
+
+printf '== T17 setup.sh 權限偵測 ==\n'
+if [ "$(id -u)" != "0" ]; then
+  find "$DETFIX/homeroot/vmhome" -type f | sort > "$TMP/det-perm-before.txt"
+  env HOME="$DETFIX/home" PATH="$DETPATH" \
+    MB_DETECT_OPT_HATCH_DIR="$DETFIX/opt-hatch" \
+    MB_DETECT_RUNTIME_CELL_FILE="$DETFIX/cell/runtime-cell.kdl" \
+    MB_DETECT_HOME_ROOT="$DETFIX/homeroot" \
+    MB_DETECT_SYSTEMD_SYSTEM_DIR="$DETFIX/systemd-system" \
+    MB_DETECT_SYSTEMCTL_BIN="$DETFIX/stubbin/systemctl" \
+    MB_DETECT_TAILSCALE_BIN="$DETFIX/stubbin/tailscale" \
+    MB_DETECT_SUDO_BIN="$DETFIX/stubbin/fake-sudo" \
+    SYSTEMD_USER_DIR="$DETFIX/systemd-user-empty" \
+    bash "$ROOT/setup.sh" --config "$TMP/no-such-config.env" > "$TMP/t17.out" 2>&1
+  assert_eq "無 root 無 sudo 時 rc=4" "4" "$?"
+  assert_contains "權限不足說明" "$TMP/t17.out" "需要 root"
+  find "$DETFIX/homeroot/vmhome" -type f | sort > "$TMP/det-perm-after.txt"
+  if cmp -s "$TMP/det-perm-before.txt" "$TMP/det-perm-after.txt"; then t_pass "權限不足未安裝（零寫入）"; else t_fail "權限不足時仍寫入了 VM_HOME"; fi
+else
+  t_pass "root 環境略過 sudo 偵測測試"
+fi
 
 printf '== T11 secret-scan 本機規則 ==\n'
 SCANROOT="$TMP/scanroot"

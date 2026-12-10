@@ -23,6 +23,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 . "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=lib/detect.sh
+. "$SCRIPT_DIR/lib/detect.sh"
 
 CONFIG_FILE="${MUSE_BOT_DEPLOY_CONFIG:-$SCRIPT_DIR/config.env}"
 DRY_RUN=0
@@ -62,6 +64,11 @@ done
 export DRY_RUN
 
 mb_load_config "$CONFIG_FILE"
+# VM_HOME（與相關 VM 值）未設定時先探測：家目錄下要有 hooks/tailcat/orca 標記的唯一候選，
+# 探測不到就維持未設定，由下面的檢查停下並說明（或改走 ./setup.sh）。
+if [ -z "${VM_HOME:-}" ]; then
+  mb_probe_vm_values || true
+fi
 mb_apply_defaults
 
 case "${VM_TAILCAT_SSH_MODE:-no-auth-ssh}" in
@@ -77,7 +84,7 @@ case "${VM_EGRESS_PROXY:-}" in
   *) mb_die "VM_EGRESS_PROXY 應以 http://、https:// 或 socks5:// 開頭，或留空" ;;
 esac
 
-[ -n "${VM_HOME:-}" ] || mb_die "VM_HOME 未設定：請在 config.env 填 VM 家目錄（或 VM_USER 讓腳本推導 /home/<user>）"
+[ -n "${VM_HOME:-}" ] || mb_die "VM_HOME 未設定：探測不到唯一的 VM 家目錄。請在 config.env 填 VM 家目錄（或 VM_USER 讓腳本推導 /home/<user>），或改用 ./setup.sh 自動探測"
 TC_DIR="$VM_HOME/tailcat"
 KEYS_DIR="$VM_HOME/.config/tailcat/keys"
 ORCA_DIR="$VM_HOME/orca"
