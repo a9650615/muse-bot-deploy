@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck gitleaks || sudo apt-get install -y -qq shellcheck
+
+      - name: ShellCheck
+        run: shellcheck install-host.sh uninstall-host.sh install-vm.sh uninstall-vm.sh doctor.sh lib/common.sh vm/install-or-restore.sh vm/tailcat-health.sh tools/secret-scan.sh tests/run-tests.sh
+
+      - name: bash -n
+        run: |
+          for f in install-host.sh uninstall-host.sh install-vm.sh uninstall-vm.sh doctor.sh lib/common.sh vm/install-or-restore.sh vm/tailcat-health.sh tools/secret-scan.sh tests/run-tests.sh; do
+            bash -n "$f"
+          done
+
+      - name: Tests (fixture, no real system touched)
+        run: bash tests/run-tests.sh
+
+      - name: Secret scan (grep rules)
+        run: bash tools/secret-scan.sh
+
+      - name: Secret scan (gitleaks, if available)
+        if: ${{ !cancelled() }}
+        run: |
+          if command -v gitleaks >/dev/null 2>&1; then
+            gitleaks detect --no-banner --redact --source . || true
+          else
+            echo "gitleaks not installed; grep-rule scan above is the baseline"
+          fi

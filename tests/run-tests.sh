@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# run-tests — muse-bot-deploy 回歸測試（fixture 環境，不碰真實系統）
+#
+# 全部在 mktemp 目錄裡用假設定與 stub 指令跑：
+#   - bash -n 語法檢查
+#   - rewrite_pairing：endpoint 改寫、其他欄位保留
+#   - team_edit：新增 bot/房間、重跑冪等、--check 行為、remove
+#   - port picker：跳過被占用埠、沿用狀態檔
+#   - install-host --dry-run：exit 0 且 fixture 樹零寫入、stub 無異動呼叫
+#   - install-vm --dry-run：exit 0 且 VM_HOME 零寫入
+#   - uninstall-host 未加 --yes：只印計畫 exit 2
+#   - secret-scan：repo 本身乾淨
+# 任何一項失敗 exit 1。執行：bash tests/run-tests.sh
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d)"
+PASS_N=0
+FAIL_N=0
+PORT_PID=""
+
+cleanup() {
+  [ -n "$PORT_PID" ] && kill "$PORT_PID" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+t_pass() { PASS_N=$((PASS_N + 1)); printf '  [PASS] %s\n' "$1"; }
+t_fail() { FAIL_N=$((FAIL_N + 1)); printf '  [FAIL] %s\n' "$1"; }
+assert_eq() { # assert_eq <desc> <expected> <actual>
+  if [ "$2" = "$3" ]; then t_pass "$1"; else t_fail "$1（要='$2' 實際='$3'）"; fi
+}
+assert_contains() { # assert_contains <desc> <file> <pattern>
+  if grep -qF -- "$3" "$2" 2>/dev/null; then t_pass "$1"; else t_fail "$1（找不到：$3）"; fi
+}
+assert_not_contains() {
+  if grep -qF -- "$3" "$2" 2>/dev/null; then t_fail "$1（不該出現：$3）"; else t_pass "$1"; fi
+}
+
+printf '== T1 bash -n ==\n'
+for f in "$ROOT/install-host.sh" "$ROOT/uninstall-host.sh" "$ROOT/install-vm.sh" \
+         "$ROOT/uninstall-vm.sh" "$ROOT/doctor.sh" "$ROOT/lib/common.sh" \
+         "$ROOT/vm/install-or-restore.sh" "$ROOT/vm/tailcat-health.sh" \
+         "$ROOT/tools/secret-scan.sh" "$ROOT/tests/run-tests.sh"; do
+  if bash -n "$f" 2>/dev/null; then t_pass "語法 OK: ${f##*/}"; else t_fail "語法錯誤: $f"; fi
+done
+
+# --- fixture 準備 -------------------------------------------------------------
+FIX="$TMP/fixture"
+mkdir -p "$FIX/creds" "$FIX/systemd-user" "$FIX/home/.config/openmausbot" "$FIX/stubbin" "$FIX/vmhome/orca"
+chmod 700 "$FIX/creds"
+printf 'tc-fixture-addr\n' > "$FIX/creds/orca.addr"
+printf 'tc-fixture-addr\n' > "$FIX/creds/ssh.addr"
+chmod 600 "$FIX/creds/orca.addr" "$FIX/creds/ssh.addr"
+
+python3 - "$FIX/creds/pairing-code" <<'PYEOF'
+import base64, json, sys
+payload = {
+    "deviceToken": "fixture-device-token",
+    "endpoint": "ws://192.0.2.10:6768",
+    "hostDescriptor": {"os": "fixture"},
+    "pairedDeviceId": "fixture-device-id",
+    "publicKeyB64": "Zml4dHVyZQ==",
+    "scope": "runtime",
+    "v": 1,
+}
+code = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+open(sys.argv[1], "w").write(f"orca://pair?code={code}\n")
+PYEOF
+chmod 600 "$FIX/creds/pairing-code"
+
+cat > "$FIX/team.yaml" <<'YEOF'
+version: 1
+teams: []
+bots:
+  - name: fixtureadmin
+    model: fixture/model
+    effort: low
+    approval: ask
+    computer: off
+rooms:
+  - name: RoomA
+    members: [fixtureadmin]
+  - name: RoomB
+    members:
+      - fixtureadmin
+YEOF
+
+cat > "$FIX/stubbin/orca" <<'SEOF'
+#!/usr/bin/env bash
+printf 'orca %s\n' "$*" >> "$STUB_LOG"
+case "${1:-} ${2:-}" in
+  "environment list") exit 0 ;;
+  "environment show") exit 0 ;;
+  "environment add") exit 0 ;;
+  *) exit 0 ;;
+esac
+SEOF
+
+cat > "$FIX/stubbin/openmausbot" <<'SEOF'
+#!/usr/bin/env bash
+printf 'openmausbot %s\n' "$*" >> "$STUB_LOG"
+case "${1:-} ${2:-}" in
+  "token list") exit 0 ;;
+  "token create") exit 0 ;;
+  "token revoke") exit 0 ;;
+  "team apply") printf 'plan: no-op (stub)\n'; exit 0 ;;
+  bots) exit 0 ;;
+  whoami) exit 0 ;;
+  *) exit 0 ;;
+esac
+SEOF
+
+cat > "$FIX/stubbin/tailscale" <<'SEOF'
+#!/usr/bin/env bash
+printf 'tailscale %s\n' "$*" >> "$STUB_LOG"
+case "${1:-} ${2:-}" in
+  "debug prefs") printf '{"OperatorUser":"fixtureowner","RunSSH":true}\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+SEOF
+chmod +x "$FIX/stubbin/orca" "$FIX/stubbin/openmausbot" "$FIX/stubbin/tailscale"
+export STUB_LOG="$FIX/stub.log"
+: > "$STUB_LOG"
+
+cat > "$FIX/vmhome/orca/run.sh" <<'REOF'
+#!/usr/bin/env bash
+exec app serve --port 6768 --pairing-address 192.0.2.99
+REOF
+
+cat > "$FIX/config.env" <<CEOF
+ENABLE_ORCA=true
+VM_NAME=fixtureenv
+VM_ORCA_PORT=6768
+LOCAL_FORWARD_PORT=
+LOCAL_FORWARD_PORT_BASE=18080
+TAILCAT_BIN=/bin/true
+ORCA_BIN=$FIX/stubbin/orca
+MAUS_BIN=$FIX/stubbin/openmausbot
+TAILSCALE_BIN=$FIX/stubbin/tailscale
+CREDS_DIR=$FIX/creds
+SYSTEMD_USER_DIR=$FIX/systemd-user
+SERVICE_USER=fixtureuser
+SERVICE_USER_HOME=$FIX/home
+OWNER_USER=fixtureowner
+MAUS_TEAM_FILE=$FIX/team.yaml
+MAUS_BOT_NAME=fixturebot
+MAUS_TOKEN_LABEL=fixturebot-token
+MAUS_TOKEN_EXPIRES=90d
+MAUS_ROOMS=RoomA,RoomB
+MAUS_BOT_MODEL=fixture/model
+VM_USER=fixturevm
+VM_HOME=$FIX/vmhome
+VM_EGRESS_PROXY=
+VM_PAIRING_ADDRESS=192.0.2.20
+CEOF
+
+printf '== T2 rewrite_pairing ==\n'
+python3 "$ROOT/lib/rewrite_pairing.py" "$FIX/creds/pairing-code" "ws://127.0.0.1:18080" "$TMP/rewritten.txt"
+assert_eq "改寫後檔案存在" "yes" "$([ -s "$TMP/rewritten.txt" ] && echo yes || echo no)"
+rewrite_result="$(python3 - "$TMP/rewritten.txt" <<'PYEOF'
+import base64, json, sys, urllib.parse
+text = open(sys.argv[1]).read().strip()
+code = urllib.parse.parse_qs(urllib.parse.urlparse(text).query)["code"][0]
+code += "=" * (-len(code) % 4)
+d = json.loads(base64.urlsafe_b64decode(code))
+print(d["endpoint"])
+PYEOF
+)"
+assert_eq "endpoint 改寫正確" "ws://127.0.0.1:18080" "$rewrite_result"
+rewrite_fields="$(python3 - "$TMP/rewritten.txt" <<'PYEOF'
+import base64, json, sys, urllib.parse
+text = open(sys.argv[1]).read().strip()
+code = urllib.parse.parse_qs(urllib.parse.urlparse(text).query)["code"][0]
+code += "=" * (-len(code) % 4)
+d = json.loads(base64.urlsafe_b64decode(code))
+print(d["deviceToken"] + "|" + d["scope"] + "|" + d["pairedDeviceId"])
+PYEOF
+)"
+assert_eq "其他欄位原值保留" "fixture-device-token|runtime|fixture-device-id" "$rewrite_fields"
+
+printf '== T3 team_edit ==\n'
+cp "$FIX/team.yaml" "$TMP/team-before.yaml"
+python3 "$ROOT/lib/team_edit.py" --file "$FIX/team.yaml" --bot-name fixturebot \
+  --rooms RoomA,RoomB --model fixture/model --soul-file "$ROOT/lib/bot_soul.txt" \
+  --effort low --approval ask --computer off --check >/dev/null 2>&1
+assert_eq "--check 未套用時 rc=3" "3" "$?"
+if cmp -s "$FIX/team.yaml" "$TMP/team-before.yaml"; then t_pass "--check 不寫檔"; else t_fail "--check 寫了檔"; fi
+python3 "$ROOT/lib/team_edit.py" --file "$FIX/team.yaml" --bot-name fixturebot \
+  --rooms RoomA,RoomB --model fixture/model --soul-file "$ROOT/lib/bot_soul.txt" \
+  --effort low --approval ask --computer off >/dev/null
+assert_eq "edit rc=0" "0" "$?"
+assert_contains "bot 區塊已新增" "$FIX/team.yaml" "- name: fixturebot"
+assert_contains "RoomA flow 名單含 bot" "$FIX/team.yaml" "members: [fixtureadmin, fixturebot]"
+assert_contains "RoomB block 名單含 bot" "$FIX/team.yaml" "- fixturebot"
+python3 "$ROOT/lib/team_edit.py" --file "$FIX/team.yaml" --bot-name fixturebot \
+  --rooms RoomA,RoomB --model fixture/model --soul-file "$ROOT/lib/bot_soul.txt" --check >/dev/null 2>&1
+assert_eq "重跑 --check 冪等 rc=0" "0" "$?"
+cp "$FIX/team.yaml" "$TMP/team-after-add.yaml"
+python3 "$ROOT/lib/team_edit.py" --file "$FIX/team.yaml" --bot-name fixturebot \
+  --rooms RoomA,RoomB --model fixture/model --soul-file "$ROOT/lib/bot_soul.txt" >/dev/null
+if cmp -s "$FIX/team.yaml" "$TMP/team-after-add.yaml"; then t_pass "重跑 edit 零變更"; else t_fail "重跑 edit 改了檔案"; fi
+python3 "$ROOT/lib/team_edit.py" --file "$FIX/team.yaml" --bot-name fixturebot --remove >/dev/null
+assert_not_contains "remove 後 bot 區塊消失" "$FIX/team.yaml" "name: fixturebot"
+assert_not_contains "remove 後房間名單無 bot" "$FIX/team.yaml" "fixturebot"
+
+printf '== T4 port picker ==\n'
+python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",18799)); s.listen(1); time.sleep(60)' &
+PORT_PID=$!
+sleep 1
+picked="$(bash -c '. "$1/lib/common.sh"; LOCAL_FORWARD_PORT_BASE=18799; LOCAL_FORWARD_PORT=""; mb_pick_port "$2"' _ "$ROOT" "$TMP/no-state")"
+kill "$PORT_PID" 2>/dev/null
+PORT_PID=""
+if [ -n "$picked" ] && [ "$picked" != "18799" ]; then t_pass "占用埠被跳過（picked=$picked）"; else t_fail "占用埠沒被跳過（picked=$picked）"; fi
+printf '18801\n' > "$TMP/state-port"
+picked2="$(bash -c '. "$1/lib/common.sh"; LOCAL_FORWARD_PORT_BASE=18799; LOCAL_FORWARD_PORT=""; mb_pick_port "$2"' _ "$ROOT" "$TMP/state-port")"
+assert_eq "狀態檔埠沿用" "18801" "$picked2"
+
+printf '== T5 install-host --dry-run ==\n'
+cp "$FIX/team.yaml" "$TMP/team-t5-before.yaml"
+find "$FIX" -type f ! -path '*/stub.log' | sort > "$TMP/files-before.txt"
+: > "$STUB_LOG"
+bash "$ROOT/install-host.sh" --config "$FIX/config.env" --dry-run > "$TMP/t5.out" 2>&1
+assert_eq "dry-run rc=0" "0" "$?"
+assert_contains "輸出含 dry-run 計畫" "$TMP/t5.out" "[dry-run]"
+assert_contains "輸出提到 forward" "$TMP/t5.out" "forward"
+assert_contains "ENABLE_ORCA=true 時計畫配對" "$TMP/t5.out" "environment add"
+assert_not_contains "stub 未被要求真發 token" "$STUB_LOG" "token create"
+assert_not_contains "stub 未被要求真套用 team" "$STUB_LOG" "team apply"
+find "$FIX" -type f ! -path '*/stub.log' | sort > "$TMP/files-after.txt"
+if cmp -s "$TMP/files-before.txt" "$TMP/files-after.txt" && cmp -s "$FIX/team.yaml" "$TMP/team-t5-before.yaml"; then
+  t_pass "fixture 樹零寫入"
+else
+  t_fail "dry-run 寫入了 fixture"
+fi
+
+printf '== T5b host dry-run（ENABLE_ORCA 關閉） ==\n'
+ENABLE_ORCA=false bash "$ROOT/install-host.sh" --config "$FIX/config.env" --dry-run > "$TMP/t5b.out" 2>&1
+assert_eq "預設關閉 Orca 時 rc=0" "0" "$?"
+assert_contains "輸出提到 ENABLE_ORCA 未開啟" "$TMP/t5b.out" "ENABLE_ORCA 未開啟"
+assert_not_contains "未計畫新增 Orca 環境" "$TMP/t5b.out" "environment add"
+
+printf '== T6 install-vm --dry-run ==\n'
+find "$FIX/vmhome" -type f | sort > "$TMP/vm-before.txt"
+bash "$ROOT/install-vm.sh" --config "$FIX/config.env" --dry-run > "$TMP/t6.out" 2>&1
+assert_eq "vm dry-run rc=0" "0" "$?"
+assert_contains "輸出提到 hook 定義" "$TMP/t6.out" "tailcat-health.json"
+assert_not_contains "不再安裝 systemd timer" "$TMP/t6.out" "tailcat-ensure.timer"
+assert_contains "輸出提到配對位址修正" "$TMP/t6.out" "pairing-address"
+find "$FIX/vmhome" -type f | sort > "$TMP/vm-after.txt"
+if cmp -s "$TMP/vm-before.txt" "$TMP/vm-after.txt"; then t_pass "VM_HOME 零寫入"; else t_fail "vm dry-run 寫入了 VM_HOME"; fi
+assert_contains "run.sh 未被改" "$FIX/vmhome/orca/run.sh" "192.0.2.99"
+
+printf '== T6b install-vm dry-run（ENABLE_ORCA 關閉） ==\n'
+ENABLE_ORCA=false bash "$ROOT/install-vm.sh" --config "$FIX/config.env" --dry-run > "$TMP/t6b.out" 2>&1
+assert_eq "vm 預設關閉 Orca 時 rc=0" "0" "$?"
+assert_contains "輸出提到略過配對位址修正" "$TMP/t6b.out" "略過 Orca 配對位址修正"
+
+printf '== T7 uninstall-host 未加 --yes ==\n'
+: > "$STUB_LOG"
+bash "$ROOT/uninstall-host.sh" --config "$FIX/config.env" > "$TMP/t7.out" 2>&1
+assert_eq "未加 --yes rc=2" "2" "$?"
+assert_not_contains "未呼叫 orca 環境移除" "$STUB_LOG" "environment rm"
+
+printf '== T9 hook_patch ==\n'
+hook_ast="$(python3 - "$ROOT/lib/hook_patch.py" <<'PYEOF'
+import ast, sys
+ast.parse(open(sys.argv[1], encoding="utf-8").read())
+print("AST_OK")
+PYEOF
+)"
+assert_eq "hook_patch 語法 OK" "AST_OK" "$hook_ast"
+HOOKF="$TMP/tailcat-health.json"
+HP="$ROOT/lib/hook_patch.py"
+# shellcheck disable=SC2088 # runtime script_path 的字面值，刻意不展開
+HOOK_PATH="~/hooks/scripts/tailcat-health.sh"
+python3 "$HP" --file "$HOOKF" --script-path "$HOOK_PATH" \
+  --poll-secs 900 --enabled true --prompt-file "$ROOT/lib/hook_prompt.txt" --check >/dev/null 2>&1
+assert_eq "定義不存在時 --check rc=3" "3" "$?"
+python3 "$HP" --file "$HOOKF" --script-path "$HOOK_PATH" \
+  --poll-secs 900 --enabled true --prompt-file "$ROOT/lib/hook_prompt.txt" >/dev/null
+assert_eq "建立定義 rc=0" "0" "$?"
+assert_contains "定義含 id" "$HOOKF" '"id": "tailcat-health"'
+assert_contains "定義 enabled" "$HOOKF" '"enabled": true'
+python3 "$HP" --file "$HOOKF" --script-path "$HOOK_PATH" \
+  --poll-secs 900 --enabled true --prompt-file "$ROOT/lib/hook_prompt.txt" --check >/dev/null 2>&1
+assert_eq "重跑 --check 冪等 rc=0" "0" "$?"
+created1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["created_at_ms"])' "$HOOKF")"
+python3 - "$HOOKF" <<'PYEOF'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+d["prompt"] = "custom-prompt"
+d["poll_interval_secs"] = 300
+d["enabled"] = False
+json.dump(d, open(p, "w", encoding="utf-8"), indent=2)
+PYEOF
+python3 "$HP" --file "$HOOKF" --script-path "$HOOK_PATH" \
+  --poll-secs 900 --enabled true --prompt-file "$ROOT/lib/hook_prompt.txt" >/dev/null
+assert_contains "自訂 prompt 保留" "$HOOKF" "custom-prompt"
+assert_contains "poll 已修補回 900" "$HOOKF" '"poll_interval_secs": 900'
+created2="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["created_at_ms"])' "$HOOKF")"
+assert_eq "created_at_ms 保留" "$created1" "$created2"
+python3 "$HP" --file "$HOOKF" --script-path "$HOOK_PATH" --remove --check >/dev/null 2>&1
+assert_eq "remove --check rc=3" "3" "$?"
+python3 "$HP" --file "$HOOKF" --script-path "$HOOK_PATH" --remove >/dev/null
+assert_eq "remove 後檔案不存在" "no" "$([ -e "$HOOKF" ] && echo yes || echo no)"
+python3 "$HP" --file "$HOOKF" --script-path "$HOOK_PATH" --remove >/dev/null 2>&1
+assert_eq "remove 重跑 rc=0" "0" "$?"
+
+printf '== T10 doctor hook 與 Orca 可選 ==\n'
+VD="$FIX/vmdoctor"
+mkdir -p "$VD/tailcat" "$VD/.config/tailcat/keys" "$VD/hooks/definitions" \
+         "$VD/hooks/scripts" "$VD/hooks/logs" "$VD/hooks/runtime/poll-schedule"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$VD/hooks/scripts/tailcat-health.sh"
+chmod +x "$VD/hooks/scripts/tailcat-health.sh"
+printf '{}\n' > "$VD/hooks/runtime/poll-schedule/tailcat-health.json"
+python3 - "$VD/hooks/definitions/tailcat-health.json" <<'PYEOF'
+import json, sys
+d = {
+    "version": 1,
+    "id": "tailcat-health",
+    "enabled": True,
+    "script_path": "~/hooks/scripts/tailcat-health.sh",
+    "poll_interval_secs": 900,
+    "script_timeout_secs": 600,
+}
+json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), indent=2)
+PYEOF
+python3 - "$VD/hooks/logs/tailcat-health.jsonl" <<'PYEOF'
+import json, sys, time
+row = {"dry_run": False, "outcome": "silent", "finished_at_ms": int(time.time() * 1000) - 60000}
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(row) + "\n")
+PYEOF
+cat > "$FIX/vmdoctor.env" <<VEOF
+VM_HOME=$VD
+VM_HOOK_POLL_SECS=900
+ENABLE_ORCA=false
+VEOF
+bash "$ROOT/doctor.sh" --config "$FIX/vmdoctor.env" --side vm --quick > "$TMP/t10.out" 2>&1
+assert_contains "doctor hook 定義 PASS" "$TMP/t10.out" "[PASS] hook 定義存在"
+assert_contains "doctor hook 最近 silent PASS" "$TMP/t10.out" "[PASS] 最近一次 hook 執行 silent healthy"
+assert_contains "doctor Orca 埠 SKIP" "$TMP/t10.out" "[SKIP] Orca 埠"
+python3 - "$VD/hooks/logs/tailcat-health.jsonl" <<'PYEOF'
+import json, sys, time
+row = {"dry_run": False, "outcome": "wake", "finished_at_ms": int(time.time() * 1000) - 60000}
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(row) + "\n")
+PYEOF
+bash "$ROOT/doctor.sh" --config "$FIX/vmdoctor.env" --side vm --quick > "$TMP/t10w.out" 2>&1
+assert_contains "doctor hook wake FAIL" "$TMP/t10w.out" "[FAIL] 最近一次 hook 執行 outcome=wake"
+ENABLE_ORCA=false bash "$ROOT/doctor.sh" --config "$FIX/config.env" --side host --quick > "$TMP/t10h.out" 2>&1
+assert_contains "doctor host Orca 環境 SKIP" "$TMP/t10h.out" "Orca 環境 'fixtureenv' 檢查略過"
+
+printf '== T11 secret-scan 本機規則 ==\n'
+SCANROOT="$TMP/scanroot"
+mkdir -p "$SCANROOT"
+# 代稱字樣拆開組裝，避免測試檔本身命中本機規則掃描。
+CODEWORD="$(printf 'ai%s' 'pc')"
+printf 'note: %s\n' "$CODEWORD" > "$SCANROOT/data.txt"
+bash "$ROOT/tools/secret-scan.sh" "$SCANROOT" > "$TMP/t11a.out" 2>&1
+assert_eq "無本機規則時通用規則不命中代稱字樣" "0" "$?"
+printf '%s\n' "$CODEWORD" > "$SCANROOT/.secret-scan.local"
+bash "$ROOT/tools/secret-scan.sh" "$SCANROOT" > "$TMP/t11b.out" 2>&1
+assert_eq "有本機規則時代稱字樣命中 rc=1" "1" "$?"
+assert_contains "命中標籤為本機規則" "$TMP/t11b.out" "本機規則[1]"
+assert_not_contains "本機規則檔本身不被掃描" "$TMP/t11b.out" ".secret-scan.local:"
+rm -f "$SCANROOT/.secret-scan.local"
+
+printf '== T8 secret-scan ==\n'
+bash "$ROOT/tools/secret-scan.sh" "$ROOT" > "$TMP/t8.out" 2>&1
+assert_eq "repo 掃描乾淨 rc=0" "0" "$?"
+
+printf '== 結果：PASS %d、FAIL %d ==\n' "$PASS_N" "$FAIL_N"
+[ "$FAIL_N" = "0" ]

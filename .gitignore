@@ -1,0 +1,23 @@
+# 真實設定與憑證：絕對不進版控
+config.env
+*.local.env
+.secret-scan.local
+pairing-code
+pairing.txt
+*.addr
+token
+*.token
+
+# 腳本自動備份與日誌
+*.bak-*
+*.bak
+*.log
+restore.log
+ensure.log
+
+# 系統與編輯器雜項
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+.vscode/
