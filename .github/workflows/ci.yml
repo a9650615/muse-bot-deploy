@@ -16,11 +16,11 @@ jobs:
           sudo apt-get install -y -qq shellcheck gitleaks || sudo apt-get install -y -qq shellcheck
 
       - name: ShellCheck
-        run: shellcheck setup.sh install-host.sh uninstall-host.sh install-vm.sh uninstall-vm.sh doctor.sh lib/common.sh lib/detect.sh vm/install-or-restore.sh vm/tailcat-health.sh tools/secret-scan.sh tests/run-tests.sh
+        run: shellcheck setup.sh install-host.sh uninstall-host.sh install-vm.sh uninstall-vm.sh doctor.sh lib/common.sh lib/detect.sh lib/forward-watchdog.sh vm/install-or-restore.sh vm/tailcat-health.sh vm/hook-guard.sh tools/secret-scan.sh tests/run-tests.sh
 
       - name: bash -n
         run: |
-          for f in setup.sh install-host.sh uninstall-host.sh install-vm.sh uninstall-vm.sh doctor.sh lib/common.sh lib/detect.sh vm/install-or-restore.sh vm/tailcat-health.sh tools/secret-scan.sh tests/run-tests.sh; do
+          for f in setup.sh install-host.sh uninstall-host.sh install-vm.sh uninstall-vm.sh doctor.sh lib/common.sh lib/detect.sh lib/forward-watchdog.sh vm/install-or-restore.sh vm/tailcat-health.sh vm/hook-guard.sh tools/secret-scan.sh tests/run-tests.sh; do
             bash -n "$f"
           done
 
