@@ -185,6 +185,32 @@ doctor_host() {
     result WARN "找不到 forward 埠紀錄（狀態檔與 LOCAL_FORWARD_PORT 都空）"
   fi
 
+  # forward watchdog：沒有它，forward 連線死掉（VM 重建/重啟後常見）時
+  # 行程還活著但轉發永遠掛住，systemd 的 Restart=always 不會動作，
+  # 只能靠人手動重啟。timer 不在 = 這個修法 absent，下面兩項任一缺即 FAIL。
+  local wd_service="${FORWARD_SERVICE}-watchdog"
+  expect FAIL "forward watchdog timer active" "forward watchdog timer 未 active：$wd_service.timer（連線死掉時不會自動重啟，先跑 install-host.sh）" \
+    -- systemctl --user is-active --quiet "$wd_service.timer"
+  expect FAIL "forward watchdog 腳本存在且可執行" "forward watchdog 腳本不存在或不可執行：$creds/forward-watchdog.sh（先跑 install-host.sh）" \
+    -- test -x "$creds/forward-watchdog.sh"
+  if [ -n "${FORWARD_TAILNET_PORT:-}" ]; then
+    local tn_service="${FORWARD_TAILNET_SERVICE:-${FORWARD_SERVICE}-tailnet}"
+    expect FAIL "tailnet forward 服務 active" "tailnet forward 服務未 active：$tn_service" \
+      -- systemctl --user is-active --quiet "$tn_service"
+    if [ -n "${TAILSCALE_BIN:-}" ] && command -v curl >/dev/null 2>&1; then
+      local tn_ip=""
+      tn_ip="$("$TAILSCALE_BIN" ip -4 2>/dev/null | head -n 1 || true)"
+      if [ -n "$tn_ip" ]; then
+        expect FAIL "tailnet forward 的 HTTP 探測回 200" "tailnet forward HTTP 探測失敗（http://$tn_ip:$FORWARD_TAILNET_PORT/）" \
+          -- curl -fs -m 8 -o /dev/null "http://$tn_ip:$FORWARD_TAILNET_PORT/"
+      else
+        result WARN "取不到 tailscale IP，tailnet forward HTTP 探測略過"
+      fi
+    else
+      result SKIP "tailnet forward HTTP 探測略過（無 tailscale 或 curl）"
+    fi
+  fi
+
   if [ "$ENABLE_ORCA" != "true" ]; then
     result SKIP "Orca 環境 '$VM_NAME' 檢查略過（ENABLE_ORCA 未開啟；forward 本身已在上方檢查）"
   elif [ -n "$ORCA_BIN" ]; then
@@ -410,6 +436,33 @@ PYEOF
   fi
   expect WARN "runtime 排程檔存在" "runtime 排程檔不存在（runtime 尚未排程，第一輪後會建立）" \
     -- test -f "$hooks_dir/runtime/poll-schedule/tailcat-health.json"
+  # hook-guard：hook 本體被停用時唯一的自動拉回機制（systemd timer）。
+  # 缺了不直接代表 hook 壞掉（hook enabled 檢查已 FAIL），故 WARN 等級，
+  # 與 host 端 watchdog 的 FAIL 分工一致：hook 是主，guard 是保險。
+  expect WARN "hook-guard timer active" "tailcat-hook-guard.timer 未 active（hook 被停用時不會自動拉回 enabled；重跑 install-vm.sh）" \
+    -- systemctl is-active --quiet tailcat-hook-guard.timer
+  # orca-health 是 VM 既有的另一支 runtime hook，本包不管理它，只提醒：
+  # 它若是停用，VM 重建後 orca 服務不會自動還原（tailcat-health 只管 tailcat）。
+  local orca_hook_def="$hooks_dir/definitions/orca-health.json"
+  if [ -f "$orca_hook_def" ] && command -v python3 >/dev/null 2>&1; then
+    local orca_hook_enabled=""
+    orca_hook_enabled="$(python3 - "$orca_hook_def" <<'PYEOF'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    print("true" if d.get("enabled") else "false")
+except Exception:
+    print("error")
+PYEOF
+)"
+    if [ "$orca_hook_enabled" = "true" ]; then
+      result PASS "orca-health hook 已 enabled（本包不管理，僅提醒）"
+    elif [ "$orca_hook_enabled" = "error" ]; then
+      result WARN "orca-health hook 定義無法解析（本包不管理，請至 VM 確認）"
+    else
+      result WARN "orca-health hook 未 enabled（本包不管理；VM 重建後 orca 服務不會自動還原，請至 VM 確認後開啟）"
+    fi
+  fi
   if [ "$QUICK" != "1" ] && [ -x "$tc_dir/tailcat" ] && [ -s "$tc_dir/orca.addr" ]; then
     expect FAIL "tailcat ping 到 orca 位址成功" "tailcat ping 失敗（DERP 或服務異常）" \
       -- timeout 30 "$tc_dir/tailcat" ping "$(cat "$tc_dir/orca.addr")"

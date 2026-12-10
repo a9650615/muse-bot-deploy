@@ -101,16 +101,17 @@ remove_hook() {
 main() {
   mb_log "VM 端還原開始（VM_HOME：$VM_HOME，dry-run：$DRY_RUN，purge：$PURGE）"
   remove_hook
+  mb_run systemctl disable --now tailcat-hook-guard.timer || true
   mb_run systemctl disable --now tailcat-orca.service tailcat-ssh.service || note_fail "停用 tailcat 服務"
   local name
-  for name in tailcat-orca.service tailcat-ssh.service; do
+  for name in tailcat-orca.service tailcat-ssh.service tailcat-hook-guard.service tailcat-hook-guard.timer; do
     mb_run rm -f "/etc/systemd/system/$name"
   done
   mb_run systemctl daemon-reload || note_fail "daemon-reload"
-  mb_run systemctl reset-failed tailcat-orca.service tailcat-ssh.service || true
+  mb_run systemctl reset-failed tailcat-orca.service tailcat-ssh.service tailcat-hook-guard.service tailcat-hook-guard.timer || true
 
   if [ "$PURGE" = "1" ]; then
-    for name in vm-deploy.env run-orca.sh run-ssh.sh; do
+    for name in vm-deploy.env run-orca.sh run-ssh.sh hook-guard.sh tailcat-hook-guard.service tailcat-hook-guard.timer; do
       if [ "$DRY_RUN" = "1" ]; then
         printf '[dry-run] rm -f %s/%s\n' "$TC_DIR" "$name"
       elif [ -e "$TC_DIR/$name" ]; then

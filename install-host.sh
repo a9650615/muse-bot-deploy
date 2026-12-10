@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # muse-bot-deploy — host（本機）端安裝
 #
-# 做四件事（全部 idempotent，重跑只補缺少的、不重複建立）：
-#   1. tailcat forward 的 systemd 使用者服務（VM Orca 埠 → 本機空閒埠）
-#   2. 用配對碼把 Orca 遠端環境加進本機（endpoint 改寫成本機 forward）
-#   3. 低權限服務帳號（無 sudo、密碼鎖定）+ 保證 Tailscale OperatorUser 不被改走
-#   4. OpenMausBot 專屬 bot 與 client token（token 存服務帳號家目錄 600）
+# 做五件事（全部 idempotent，重跑只補缺少的、不重複建立）：
+#   1. tailcat forward 的 systemd 使用者服務（VM Orca 埠 → 本機空閒埠；
+#      config 設 FORWARD_TAILNET_PORT 時再多裝一條綁 tailscale 介面的）
+#   2. forward watchdog（systemd timer 每分鐘探測）：tailcat forward 行程在
+#      遠端連線死掉後不會自己退出、systemd 顯示 active 但轉發永遠掛住，
+#      watchdog 負責偵測並重啟該服務（見 lib/forward-watchdog.sh）
+#   3. 用配對碼把 Orca 遠端環境加進本機（endpoint 改寫成本機 forward）
+#   4. 低權限服務帳號（無 sudo、密碼鎖定）+ 保證 Tailscale OperatorUser 不被改走
+#   5. OpenMausBot 專屬 bot 與 client token（token 存服務帳號家目錄 600）
 #
 # 既有的 token 絕不重發或撤銷：token 名稱已存在時直接略過。
 # 既有的配對絕不更動 environment 名稱衝突以外的東西：名稱已存在但 endpoint
@@ -148,6 +152,34 @@ fetch_pairing_if_missing() {
 
 # --- 1. forward systemd 使用者服務 -------------------------------------------
 FORWARD_PORT=""
+WATCHDOG_SCRIPT_FILE="$CREDS_DIR/forward-watchdog.sh"
+WATCHDOG_LIST_FILE="$CREDS_DIR/forward-watchdog.list"
+
+# install_user_unit <file> <content>：內容不同才寫（備份舊檔）；dry-run 只印計畫。
+# 結果放在全域 UNIT_CHANGED（1 = 內容有變更，呼叫端據此 restart）。
+UNIT_CHANGED=0
+install_user_unit() {
+  local file="$1" content="$2" changed=0
+  if [ -f "$file" ]; then
+    [ "$(cat "$file")" != "$content" ] && changed=1
+  else
+    changed=1
+  fi
+  UNIT_CHANGED="$changed"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] 寫入 systemd 使用者服務 %s（內容與現有相同=%s）\n' "$file" "$([ "$changed" = "0" ] && echo yes || echo no)"
+    return 0
+  fi
+  mkdir -p "$(dirname "$file")"
+  if [ "$changed" = "1" ] && [ -f "$file" ]; then
+    cp -a "$file" "$file.bak-$(date +%Y%m%d%H%M%S)-muse-bot-deploy"
+    mb_log "服務檔有變更，已備份為 $file.bak-*-muse-bot-deploy"
+  fi
+  if [ "$changed" = "1" ]; then
+    printf '%s\n' "$content" > "$file"
+    chmod 644 "$file"
+  fi
+}
 
 ensure_forward_service() {
   [ -s "$ORCA_ADDR_FILE" ] || mb_die "缺少 Orca tailcat 位址檔 $ORCA_ADDR_FILE（把 VM 的 orca.addr 複製進來，600）"
@@ -172,33 +204,124 @@ After=network-online.target
 ExecStart=/bin/sh -c 'exec $TAILCAT_BIN forward --bind=127.0.0.1 "\$(cat $ORCA_ADDR_FILE)" $port:$VM_ORCA_PORT'
 Restart=always
 RestartSec=15
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target
 EOF
 )"
-  local changed=0
-  if [ -f "$SERVICE_UNIT_FILE" ]; then
-    if [ "$(cat "$SERVICE_UNIT_FILE")" != "$unit_content" ]; then changed=1; fi
-  else
-    changed=1
+  # 可選的 tailnet forward：綁 tailscale 介面，給 tailnet 上其他電腦配對用。
+  local tailnet_unit="" tailnet_ip="" tailnet_unit_file=""
+  if [ -n "${FORWARD_TAILNET_PORT:-}" ]; then
+    case "$FORWARD_TAILNET_PORT" in
+      *[!0-9]*|"") mb_die "FORWARD_TAILNET_PORT 不是數字：$FORWARD_TAILNET_PORT" ;;
+    esac
+    [ "$FORWARD_TAILNET_PORT" != "$port" ] || mb_die "FORWARD_TAILNET_PORT 與主 forward 埠相同（$port）"
+    [ -n "${FORWARD_TAILNET_SERVICE:-}" ] || FORWARD_TAILNET_SERVICE="${FORWARD_SERVICE}-tailnet"
+    case "$FORWARD_TAILNET_SERVICE" in
+      *[!A-Za-z0-9_.-]*|"") mb_die "FORWARD_TAILNET_SERVICE 格式不合法：$FORWARD_TAILNET_SERVICE" ;;
+    esac
+    [ -n "${TAILSCALE_BIN:-}" ] || mb_die "FORWARD_TAILNET_PORT 已設定但找不到 tailscale（tailnet forward 需要綁 tailscale 介面）"
+    tailnet_ip="$("$TAILSCALE_BIN" ip -4 2>/dev/null | head -n 1 || true)"
+    if [ -z "$tailnet_ip" ] && [ "$DRY_RUN" != "1" ]; then
+      mb_die "FORWARD_TAILNET_PORT 已設定但取不到 tailscale IP（tailscale ip -4 無輸出）"
+    fi
+    [ -n "$tailnet_ip" ] || tailnet_ip="<tailscale-ip>"
+    tailnet_unit_file="$SYSTEMD_USER_DIR/$FORWARD_TAILNET_SERVICE.service"
+    tailnet_unit="$(cat <<EOF
+[Unit]
+Description=muse bot deploy: forward VM Orca $VM_ORCA_PORT to tailscale-if:$FORWARD_TAILNET_PORT
+After=network-online.target
+
+[Service]
+ExecStart=/bin/sh -c 'exec $TAILCAT_BIN forward --bind=\$($TAILSCALE_BIN ip -4) "\$(cat $ORCA_ADDR_FILE)" $FORWARD_TAILNET_PORT:$VM_ORCA_PORT'
+Restart=always
+RestartSec=15
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
+EOF
+)"
+  fi
+  # forward watchdog：每分鐘探測各 forward 的 HTTP；不通但 tailcat ping 通時
+  # 重啟該服務（適用範圍：所有本腳本安裝的 forward，含上面的 tailnet 條）。
+  local watchdog_service="${FORWARD_SERVICE}-watchdog"
+  local watchdog_unit watchdog_timer_unit list_content
+  watchdog_unit="$(cat <<EOF
+[Unit]
+Description=muse bot deploy: watchdog for $FORWARD_SERVICE forward (restart when its connection dies)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=FORWARD_WATCHDOG_LIST=$WATCHDOG_LIST_FILE
+ExecStart=/bin/bash $WATCHDOG_SCRIPT_FILE
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target
+EOF
+)"
+  watchdog_timer_unit="$(cat <<EOF
+[Unit]
+Description=muse bot deploy: forward watchdog timer (every minute)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=$watchdog_service.service
+
+[Install]
+WantedBy=timers.target
+EOF
+)"
+  # 用 printf -v 組清單：$() 會吃掉尾端換行，曾把兩條黏成一行（2026-12-10 實測）
+  printf -v list_content '%s\t%s\t%s\t%s\n' "$FORWARD_SERVICE" "http://127.0.0.1:$port/" "$ORCA_ADDR_FILE" "$TAILCAT_BIN"
+  if [ -n "$tailnet_unit" ]; then
+    local _list_line2
+    printf -v _list_line2 '%s\t%s\t%s\t%s\n' "$FORWARD_TAILNET_SERVICE" "http://$tailnet_ip:$FORWARD_TAILNET_PORT/" "$ORCA_ADDR_FILE" "$TAILCAT_BIN"
+    list_content="${list_content}${_list_line2}"
   fi
   if [ "$DRY_RUN" = "1" ]; then
-    printf '[dry-run] 寫入 systemd 使用者服務 %s（埠 %s，內容與現有相同=%s）\n' "$SERVICE_UNIT_FILE" "$port" "$([ "$changed" = "0" ] && echo yes || echo no)"
+    install_user_unit "$SERVICE_UNIT_FILE" "$unit_content"
+    printf '[dry-run] 主 forward 埠 %s，本次計畫內容如上\n' "$port"
+    [ -n "$tailnet_unit" ] && install_user_unit "$tailnet_unit_file" "$tailnet_unit"
+    install_user_unit "$SYSTEMD_USER_DIR/$watchdog_service.service" "$watchdog_unit"
+    install_user_unit "$SYSTEMD_USER_DIR/$watchdog_service.timer" "$watchdog_timer_unit"
+    printf '[dry-run] 安裝 watchdog 腳本 %s 與清單 %s（探測主 forward 埠 %s%s）\n' \
+      "$WATCHDOG_SCRIPT_FILE" "$WATCHDOG_LIST_FILE" "$port" \
+      "$([ -n "$tailnet_unit" ] && printf '、tailnet 埠 %s' "$FORWARD_TAILNET_PORT")"
     mb_run systemctl --user daemon-reload
     mb_run systemctl --user enable "$FORWARD_SERVICE"
-    [ "$changed" = "1" ] && mb_run systemctl --user restart "$FORWARD_SERVICE"
+    [ -n "$tailnet_unit" ] && mb_run systemctl --user enable "$FORWARD_TAILNET_SERVICE"
+    mb_run systemctl --user enable --now "$watchdog_service.timer"
     printf '[dry-run] 等待 http://127.0.0.1:%s/ 回 200 並寫入狀態檔 %s\n' "$port" "$PORT_STATE_FILE"
     return 0
   fi
   mkdir -p "$SYSTEMD_USER_DIR" "$CREDS_DIR"
   chmod 700 "$CREDS_DIR" 2>/dev/null || true
-  if [ -f "$SERVICE_UNIT_FILE" ] && [ "$changed" = "1" ]; then
-    cp -a "$SERVICE_UNIT_FILE" "$SERVICE_UNIT_FILE.bak-$(date +%Y%m%d%H%M%S)-muse-bot-deploy"
-    mb_log "服務檔有變更，已備份為 $SERVICE_UNIT_FILE.bak-*-muse-bot-deploy"
+  install_user_unit "$SERVICE_UNIT_FILE" "$unit_content"
+  local changed="$UNIT_CHANGED"
+  local tailnet_changed=0
+  if [ -n "$tailnet_unit" ]; then
+    install_user_unit "$tailnet_unit_file" "$tailnet_unit"
+    tailnet_changed="$UNIT_CHANGED"
   fi
-  printf '%s\n' "$unit_content" > "$SERVICE_UNIT_FILE"
-  chmod 644 "$SERVICE_UNIT_FILE"
+  # watchdog 腳本與清單（內容沒變不重寫；腳本權限 755，清單 644）
+  if ! cmp -s "$SCRIPT_DIR/lib/forward-watchdog.sh" "$WATCHDOG_SCRIPT_FILE" 2>/dev/null; then
+    cp "$SCRIPT_DIR/lib/forward-watchdog.sh" "$WATCHDOG_SCRIPT_FILE"
+  fi
+  chmod 755 "$WATCHDOG_SCRIPT_FILE"
+  if [ ! -f "$WATCHDOG_LIST_FILE" ] || [ "$(cat "$WATCHDOG_LIST_FILE")" != "$list_content" ]; then
+    printf '%s' "$list_content" > "$WATCHDOG_LIST_FILE"
+    chmod 644 "$WATCHDOG_LIST_FILE"
+  fi
+  install_user_unit "$SYSTEMD_USER_DIR/$watchdog_service.service" "$watchdog_unit"
+  local watchdog_changed="$UNIT_CHANGED"
+  install_user_unit "$SYSTEMD_USER_DIR/$watchdog_service.timer" "$watchdog_timer_unit"
+  [ "$UNIT_CHANGED" = "1" ] && watchdog_changed=1
   mb_run systemctl --user daemon-reload
   mb_run systemctl --user enable "$FORWARD_SERVICE" >/dev/null
   if [ "$changed" = "1" ] || ! systemctl --user is-active --quiet "$FORWARD_SERVICE" 2>/dev/null; then
@@ -206,12 +329,25 @@ EOF
   else
     mb_log "forward 服務已在跑且設定未變，不重啟"
   fi
+  if [ -n "$tailnet_unit" ]; then
+    mb_run systemctl --user enable "$FORWARD_TAILNET_SERVICE" >/dev/null
+    if [ "$tailnet_changed" = "1" ] || ! systemctl --user is-active --quiet "$FORWARD_TAILNET_SERVICE" 2>/dev/null; then
+      mb_run systemctl --user restart "$FORWARD_TAILNET_SERVICE"
+    else
+      mb_log "tailnet forward 服務已在跑且設定未變，不重啟"
+    fi
+  fi
+  mb_run systemctl --user enable --now "$watchdog_service.timer" >/dev/null
+  if [ "$watchdog_changed" = "1" ]; then
+    mb_run systemctl --user restart "$watchdog_service.timer" || true
+  fi
+  mb_ok "forward watchdog 已啟用（$watchdog_service.timer 每分鐘探測，連線失效自動重啟）"
   local i
   for i in $(seq 1 30); do
     if curl -fs -m 5 -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null; then
       break
     fi
-    [ "$i" = "30" ] && mb_die "forward 埠 $port 等了 60 秒仍沒有 HTTP 200：先跑 doctor 看服務與 VM 端狀態（VM 剛重建時 tailcat 服務可能要等自檢回來）"
+    [ "$i" = "30" ] && mb_die "forward 埠 $port 等了 60 秒仍沒有 HTTP 200：先跑 doctor 看服務與 VM 端狀態（VM 剛重建時 tailcat 服務可能要等自檢回來；watchdog 已啟用，VM 回來後會自動把 forward 拉回）"
     sleep 2
   done
   printf '%s\n' "$port" > "$PORT_STATE_FILE"

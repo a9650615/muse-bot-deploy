@@ -7,6 +7,9 @@
 #      （~/hooks/definitions/tailcat-health.json + ~/hooks/scripts/tailcat-health.sh，
 #      都在家目錄持久區，VM 重建後 home 還在 hook 就還在）；不健康時 hook 自動跑
 #      install-or-restore.sh 還原。
+#   2b. hook-guard（systemd timer）：hook 被停用（enabled=false）時 runtime 不會
+#      再排程它、重建後也沒人拉回 tailcat；guard 只負責把 enabled 改回 true，
+#      健康檢查與還原仍歸 hook 本體（2026-12-10 實測停用事件後加裝）。
 #   3.（可選）把 Orca run.sh 的 --pairing-address 改成正確位址（值由 config 或
 #      tailscale ip 推導，推導不到就跳過並警告，絕不寫死）
 #
@@ -269,11 +272,45 @@ EOF
 )"
   install_content "$TC_DIR/tailcat-ssh.service" "$unit_ssh" 644
 
+  # hook-guard（canonical 放在家目錄，/etc 是安裝目標，與 tailcat units 同慣例）
+  local guard_content
+  guard_content="$(cat "$SCRIPT_DIR/vm/hook-guard.sh")"
+  install_content "$TC_DIR/hook-guard.sh" "$guard_content" 755
+
+  local unit_guard unit_guard_timer
+  unit_guard="$(cat <<EOF
+[Unit]
+Description=tailcat-health hook guard (re-enable the runtime hook if it was disabled)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $TC_DIR/hook-guard.sh
+EOF
+)"
+  install_content "$TC_DIR/tailcat-hook-guard.service" "$unit_guard" 644
+
+  unit_guard_timer="$(cat <<EOF
+[Unit]
+Description=Run tailcat-health hook guard every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Unit=tailcat-hook-guard.service
+
+[Install]
+WantedBy=timers.target
+EOF
+)"
+  install_content "$TC_DIR/tailcat-hook-guard.timer" "$unit_guard_timer" 644
+
 }
 
 install_units_to_etc() {
   local name
-  for name in tailcat-orca.service tailcat-ssh.service; do
+  for name in tailcat-orca.service tailcat-ssh.service tailcat-hook-guard.service tailcat-hook-guard.timer; do
     if [ "$DRY_RUN" = "1" ]; then
       printf '[dry-run] cp %s /etc/systemd/system/\n' "$TC_DIR/$name"
     elif [ -f "$TC_DIR/$name" ]; then
@@ -417,6 +454,8 @@ main() {
       "$TC_DIR/install-or-restore.sh" || mb_warn "install-or-restore.sh 回傳非零，見 $TC_DIR/restore.log"
       systemctl daemon-reload >/dev/null 2>&1 || true
     fi
+    # hook-guard timer：hook 被停用時自動把 enabled 拉回 true（見 script 頭）
+    mb_run systemctl enable --now tailcat-hook-guard.timer
   fi
   fix_orca_pairing_address
   emit_pairing

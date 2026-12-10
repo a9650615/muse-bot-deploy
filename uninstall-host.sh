@@ -92,6 +92,24 @@ remove_forward() {
   fi
 }
 
+remove_watchdog() {
+  local wd_service="${FORWARD_SERVICE}-watchdog"
+  mb_run systemctl --user disable --now "$wd_service.timer" || true
+  mb_run rm -f "$SYSTEMD_USER_DIR/$wd_service.service" "$SYSTEMD_USER_DIR/$wd_service.timer"
+  mb_run rm -f "$CREDS_DIR/forward-watchdog.sh" "$CREDS_DIR/forward-watchdog.list"
+  mb_run systemctl --user daemon-reload || true
+  mb_ok "forward watchdog 已移除"
+  if [ -n "${FORWARD_TAILNET_PORT:-}" ]; then
+    local tn_service="${FORWARD_TAILNET_SERVICE:-${FORWARD_SERVICE}-tailnet}"
+    if systemctl --user cat "$tn_service" >/dev/null 2>&1 || [ -f "$SYSTEMD_USER_DIR/$tn_service.service" ]; then
+      mb_run systemctl --user disable --now "$tn_service" || note_fail "停用 $tn_service"
+      mb_run rm -f "$SYSTEMD_USER_DIR/$tn_service.service"
+      mb_run systemctl --user daemon-reload || true
+      mb_ok "tailnet forward 服務已移除"
+    fi
+  fi
+}
+
 remove_orca_env() {
   if [ "$ENABLE_ORCA" != "true" ]; then
     mb_log "ENABLE_ORCA 未開啟：略過 Orca 環境移除（既有環境保留不動）"
@@ -198,6 +216,7 @@ purge_creds() {
 
 main() {
   mb_log "host 端還原開始（dry-run：$DRY_RUN）"
+  remove_watchdog
   remove_forward
   remove_orca_env
   restore_operator

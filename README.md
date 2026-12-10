@@ -26,6 +26,11 @@ VM 換掉或新開時，兩端各 clone 一次、各跑一支即可接回來。
   以低權限帳號登入 host，用該帳號底下的 OpenMausBot 專屬 token 在指定房間收發訊息。
 - **VM 重建自癒**：VM 上的 runtime hook（定義與腳本都在家目錄持久區）每 15 分鐘檢查
   tailcat 服務，掛了就自動還原（重抓 binary、補金鑰、重裝 unit、重啟、驗證）。
+  另有一隻 systemd timer 守的 hook-guard：hook 若被停用（`enabled=false`），
+  它會把開關拉回來，否則重建後沒有任何東西會自動還原 tailcat。
+- **forward 斷線自癒**：tailcat forward 行程在遠端連線死掉後不會自己退出
+  （systemd 顯示 active、埠還在聽，轉發卻永遠掛住），所以 host 上有一隻
+  watchdog timer 每分鐘探測各 forward：不通但 tailcat ping 通時就重啟該服務。
 
 所有機器專屬值（位址、配對碼、token、帳號、房間、埠）都從 `config.env` 或環境變數讀，
 程式裡沒有寫死任何一台機器的值；憑證只放本機 600 權限檔案，絕不進版控。
@@ -84,7 +89,10 @@ cp config.example.env config.env   # 填真實值：房間、模型、team.yaml 
 
 1. **forward 服務**：在 `~/.config/systemd/user/` 產生使用者服務，
    用 tailcat 把 VM 的 Orca 埠 forward 到本機空閒埠（自動挑埠並記狀態檔；
-   已有部署會沿用既有配對的埠，不會亂換）。
+   已有部署會沿用既有配對的埠，不會亂換）。config 設 `FORWARD_TAILNET_PORT`
+   時再多裝一條綁 tailscale 介面的（給 tailnet 上其他電腦配對用）。
+   附帶裝 **forward watchdog**（timer 每分鐘探測）：forward 連線死掉但行程
+   還活著時，watchdog 會重啟該服務，不必人手動介入。
 2. **低權限帳號**：建立服務帳號（預設 `musebot`，config 可改）：無 sudo 群組、
    密碼鎖定、家目錄 700。並檢查 Tailscale 的 `OperatorUser` 沒有被改成該帳號
    （被改走就還原給你平常的帳號），Tailscale SSH 沒開就開啟。
@@ -118,6 +126,8 @@ sudo ./install-vm.sh               # 裝 tailcat 服務 + 15 分鐘自檢
 都在家目錄持久區，runtime 每 15 分鐘觸發一次，不健康時自動跑
 `~/tailcat/install-or-restore.sh` 還原（這台 VM 沒有 OS cron）。定義已存在且
 相符就略過，不符才修補（先備份；只補正受管欄位，保留其他內容）。
+另外裝 hook-guard（systemd timer，每 15 分鐘）：只把被停用的 hook 定義
+`enabled` 拉回 true，避免「hook 本體被關掉 → 重建後沒人還原 tailcat」。
 
 VM 剛重建時：家目錄還在就能跑 `sudo ./install-vm.sh` 一次；hook 定義與腳本也在
 家目錄裡，runtime 會自己排程執行（排程與執行紀錄由 runtime 擁有，見
@@ -142,8 +152,8 @@ Orca 相關（僅 `ENABLE_ORCA=true`）：把 Orca `run.sh` 的 `--pairing-addre
 | 指令 | 在哪跑 | 做什麼 |
 |---|---|---|
 | `./setup.sh [--dry-run] [--config FILE] [--side auto\|vm\|host] [-- <參數>]` | 兩端 | 單一入口：自動判斷端別、探測設定、呼叫對應安裝腳本（判斷不出／缺值／權限不足會停下說明） |
-| `./install-host.sh [--dry-run]` | host | forward + 帳號 + Maus bot/token；Orca 配對僅 `ENABLE_ORCA=true`（冪等） |
-| `./install-vm.sh [--dry-run]` | VM（root） | tailcat 服務 + runtime hook 自檢；Orca 配對位址修正僅 `ENABLE_ORCA=true` |
+| `./install-host.sh [--dry-run]` | host | forward（含可選 tailnet 條）+ watchdog + 帳號 + Maus bot/token；Orca 配對僅 `ENABLE_ORCA=true`（冪等） |
+| `./install-vm.sh [--dry-run]` | VM（root） | tailcat 服務 + runtime hook 自檢 + hook-guard；Orca 配對位址修正僅 `ENABLE_ORCA=true` |
 | `./doctor.sh [--side host\|vm\|all] [--quick]` | 兩端 | 唯讀檢查，逐項 PASS/WARN/FAIL/SKIP（Orca 項目在關閉時報 SKIP）；FAIL 時 exit 1 |
 | `./uninstall-host.sh --yes` | host | 還原 forward/OperatorUser（Orca 環境僅 `ENABLE_ORCA=true` 時移除）；`--with-maus` 才刪 bot/token，`--with-user` 才刪帳號 |
 | `./uninstall-vm.sh --yes` | VM（root） | 移除 hook 自檢與 tailcat 服務並移除 /etc units；`--purge` 才刪本部署檔案（保留金鑰與位址） |
@@ -161,6 +171,7 @@ Orca 相關（僅 `ENABLE_ORCA=true`）：把 Orca `run.sh` 的 `--pairing-addre
   doctor 在 `false` 時對 Orca 項目報 SKIP）、`VM_NAME`（Orca 環境名）、
   `VM_ORCA_PORT`、`LOCAL_FORWARD_PORT`（留空=自動挑埠）
 - host：`CREDS_DIR`、`SERVICE_USER`（低權限帳號）、`OWNER_USER`（OperatorUser 要還原給誰）、
+  `FORWARD_TAILNET_PORT`（留空不開綁 tailscale 介面的第二條 forward）、
   `MAUS_TEAM_FILE`、`MAUS_BOT_NAME`、`MAUS_TOKEN_LABEL`、`MAUS_ROOMS`、`MAUS_BOT_MODEL`
 - VM：`VM_USER`、`VM_HOME`（留空時 `./setup.sh`／`install-vm.sh` 會探測家目錄下
   hooks／tailcat／orca 標記的唯一候選）、`VM_HOOK_POLL_SECS`（hook 間隔秒數，預設 900）、
@@ -186,6 +197,10 @@ Orca 相關（僅 `ENABLE_ORCA=true`）：把 Orca `run.sh` 的 `--pairing-addre
   forward 服務是否 active、`./doctor.sh` 的 HTTP 探測結果。
 - **forward 服務起不來**：`systemctl --user status muse-server-forward` 看 tailcat 的錯誤；
   確認 `orca.addr` 是 VM 最新位址檔複製來的（VM 重建後位址可能已變）。
+- **forward 顯示 active 但連不通**：tailcat forward 行程在遠端連線死掉後不會退出，
+  systemd 顯示 active、埠還在聽，轉發卻掛住（`tailcat ping` 新連線會通）。
+  watchdog timer 每分鐘探測並自動重啟；看 `journalctl --user -u muse-server-forward-watchdog`
+  確認它有在跑，doctor 也會 FAIL 提示 watchdog 不在。
 - **VM 端 tailcat 服務不在**：等 runtime hook 下一輪（15 分鐘內），看
   `~/hooks/logs/tailcat-health.jsonl` 最近一次是否 silent；或立刻手動跑
   `~/tailcat/install-or-restore.sh`；還不行就 `sudo ./install-vm.sh`。

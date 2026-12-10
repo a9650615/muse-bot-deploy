@@ -42,6 +42,7 @@ assert_not_contains() {
 printf '== T1 bash -n ==\n'
 for f in "$ROOT/setup.sh" "$ROOT/install-host.sh" "$ROOT/uninstall-host.sh" "$ROOT/install-vm.sh" \
          "$ROOT/uninstall-vm.sh" "$ROOT/doctor.sh" "$ROOT/lib/common.sh" "$ROOT/lib/detect.sh" \
+         "$ROOT/lib/forward-watchdog.sh" "$ROOT/vm/hook-guard.sh" \
          "$ROOT/vm/install-or-restore.sh" "$ROOT/vm/tailcat-health.sh" \
          "$ROOT/tools/secret-scan.sh" "$ROOT/tests/run-tests.sh"; do
   if bash -n "$f" 2>/dev/null; then t_pass "語法 OK: ${f##*/}"; else t_fail "語法錯誤: $f"; fi
@@ -553,6 +554,82 @@ if grep -qF '判斷不明' "$TMP/t14.out" && grep -qF '判斷不明' "$TMP/t18-u
 else
   t_fail "同一不明 fixture：setup 與 doctor 行為不同"
 fi
+
+printf '== T19 forward watchdog 與 hook-guard ==\n'
+WD="$TMP/watchdog"
+mkdir -p "$WD/bin"
+cat > "$WD/bin/systemctl" <<'SEOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$STUB_LOG"
+if [ "${2:-}" = "is-active" ]; then
+  [ "${MB_STUB_ACTIVE:-1}" = "1" ] && exit 0 || exit 3
+fi
+exit 0
+SEOF
+cat > "$WD/bin/curl" <<'SEOF'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "$STUB_LOG"
+exit "${MB_STUB_CURL_RC:-0}"
+SEOF
+cat > "$WD/bin/tailcat" <<'SEOF'
+#!/usr/bin/env bash
+printf 'tailcat %s\n' "$*" >> "$STUB_LOG"
+exit "${MB_STUB_PING_RC:-0}"
+SEOF
+chmod +x "$WD/bin/systemctl" "$WD/bin/curl" "$WD/bin/tailcat"
+printf 'fixture-addr\n' > "$WD/orca.addr"
+printf 'muse-server-forward\thttp://127.0.0.1:18080/\t%s\t%s\n' "$WD/orca.addr" "$WD/bin/tailcat" > "$WD/list"
+run_wd() { # run_wd <active> <curl_rc> <ping_rc>
+  : > "$STUB_LOG"
+  MB_STUB_ACTIVE="$1" MB_STUB_CURL_RC="$2" MB_STUB_PING_RC="$3" \
+  FORWARD_WATCHDOG_LIST="$WD/list" FORWARD_WATCHDOG_SYSTEMCTL_BIN="$WD/bin/systemctl" \
+  FORWARD_WATCHDOG_CURL_BIN="$WD/bin/curl" \
+    bash "$ROOT/lib/forward-watchdog.sh" >/dev/null 2>&1
+}
+run_wd 1 0 0
+assert_not_contains "watchdog 探測通時不重啟" "$STUB_LOG" "restart"
+run_wd 1 1 0
+assert_contains "watchdog 探測不通但 ping 通時重啟" "$STUB_LOG" "restart muse-server-forward"
+run_wd 1 1 1
+assert_not_contains "watchdog ping 也不通時不重啟（等 VM 回來）" "$STUB_LOG" "restart"
+run_wd 0 1 0
+assert_contains "watchdog 未 active 時 start" "$STUB_LOG" "start muse-server-forward"
+assert_not_contains "watchdog 未 active 時不 restart" "$STUB_LOG" "restart"
+: > "$WD/list"
+: > "$STUB_LOG"
+FORWARD_WATCHDOG_LIST="$WD/list" FORWARD_WATCHDOG_SYSTEMCTL_BIN="$WD/bin/systemctl" \
+FORWARD_WATCHDOG_CURL_BIN="$WD/bin/curl" bash "$ROOT/lib/forward-watchdog.sh" >/dev/null 2>&1
+assert_eq "watchdog 空清單 rc=0" "0" "$?"
+assert_not_contains "watchdog 空清單不呼叫 systemctl" "$STUB_LOG" "systemctl"
+# 清單最後一行無換行結尾也必須被處理（bash read 陷阱迴歸：2026-12-10 實測整隻 watchdog 零次執行）
+printf 'muse-server-forward\thttp://127.0.0.1:18080/\t%s\t%s' "$WD/orca.addr" "$WD/bin/tailcat" > "$WD/list"
+run_wd 1 1 0
+assert_contains "watchdog 無換行結尾清單仍處理" "$STUB_LOG" "restart muse-server-forward"
+printf 'muse-server-forward\thttp://127.0.0.1:18080/\t%s\t%s\nmuse-server-forward-tailnet\thttp://192.0.2.5:18769/\t%s\t%s\n' \
+  "$WD/orca.addr" "$WD/bin/tailcat" "$WD/orca.addr" "$WD/bin/tailcat" > "$WD/list"
+run_wd 1 1 0
+assert_contains "watchdog 兩條清單第二條也處理" "$STUB_LOG" "restart muse-server-forward-tailnet"
+assert_eq "watchdog 兩條清單各重啟一次" "2" "$(grep -c 'restart' "$STUB_LOG")"
+
+HG="$TMP/hookguard.json"
+python3 - "$HG" <<'PYEOF'
+import json, sys
+d = {"version": 1, "id": "tailcat-health", "enabled": False,
+     "script_path": "~/hooks/scripts/tailcat-health.sh", "poll_interval_secs": 900,
+     "prompt": "keep-me", "created_at_ms": 123}
+json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), indent=2)
+PYEOF
+MB_HOOK_DEF="$HG" bash "$ROOT/vm/hook-guard.sh" >/dev/null 2>&1
+assert_eq "hook-guard rc=0" "0" "$?"
+assert_contains "hook-guard 把 enabled 拉回 true" "$HG" '"enabled": true'
+assert_contains "hook-guard 保留自訂 prompt" "$HG" "keep-me"
+assert_contains "hook-guard 保留 created_at_ms" "$HG" '"created_at_ms": 123'
+upd1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["updated_at_ms"])' "$HG")"
+MB_HOOK_DEF="$HG" bash "$ROOT/vm/hook-guard.sh" >/dev/null 2>&1
+upd2="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["updated_at_ms"])' "$HG")"
+assert_eq "hook-guard 已 enabled 時不重寫" "$upd1" "$upd2"
+MB_HOOK_DEF="$TMP/no-such-hook.json" bash "$ROOT/vm/hook-guard.sh" >/dev/null 2>&1
+assert_eq "hook-guard 定義不存在時 rc=0 略過" "0" "$?"
 
 printf '== T11 secret-scan 本機規則 ==\n'
 SCANROOT="$TMP/scanroot"
